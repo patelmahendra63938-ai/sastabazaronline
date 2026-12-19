@@ -4,6 +4,7 @@ import { createServerClient } from '@supabase/ssr';
 import { cookies } from 'next/headers';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { checkPincodeShippingRate } from '@/lib/shipping/serviceability';
+import { buildNimbusBookingAmounts } from '@/lib/nimbuspost/booking-amounts';
 
 const NIMBUSPOST_V2_BASE_URL = 'https://api-v2.nimbuspost.com';
 
@@ -720,10 +721,7 @@ export async function pushOrderToNimbusPost(orderId: string) {
 
     const paymentMethod = String(order.payment_method || '').toLowerCase();
     const isCod = paymentMethod.includes('cod');
-    const orderTotal = Math.max(
-      0,
-      Number(order.grand_total || order.total_amount || 0) || 0
-    );
+    const { itemAmounts, orderFields } = buildNimbusBookingAmounts(order, items, isCod);
 
     const packageWeightKg = toPositiveNumber(
       order.chargeable_weight_kg || order.actual_weight_kg || order.package_weight,
@@ -742,15 +740,11 @@ export async function pushOrderToNimbusPost(orderId: string) {
       5
     );
 
-    const nimbusItems = items.map((item: any) => ({
+    const nimbusItems = items.map((item: any, index: number) => ({
       name: cleanEnv(item.product_title) || 'ADHYEY BROTHERS Product',
-      qty: Math.max(1, Number(item.quantity) || 1),
-      price: Math.max(0, Number(item.unit_price) || 0),
+      ...itemAmounts[index],
       sku: cleanEnv(item.sku) || `SKU-${String(item.product_id || '').slice(0, 8)}`,
       hsn_code: cleanEnv(item.hsn_code) || undefined,
-      tax_rate: Number.isFinite(Number(item.gst_rate))
-        ? Number(item.gst_rate)
-        : undefined,
     }));
 
     const orderNumber =
@@ -763,6 +757,7 @@ export async function pushOrderToNimbusPost(orderId: string) {
       warehouse_id: warehouseId,
       shipping_address: shippingAddress,
       items: nimbusItems,
+      ...orderFields,
       package: {
         weight: packageWeightKg,
         length: packageLengthCm,
@@ -770,8 +765,6 @@ export async function pushOrderToNimbusPost(orderId: string) {
         height: packageHeightCm,
       },
     };
-
-    if (isCod) payload.order_collectable_amount = orderTotal;
 
     const response = await fetch(`${NIMBUSPOST_V2_BASE_URL}/v2/shipments`, {
       method: 'POST',
@@ -807,7 +800,7 @@ export async function pushOrderToNimbusPost(orderId: string) {
         ? `${primaryError} | Details: ${validationError}`
         : primaryError;
 
-      if (isAlreadyExistsNimbusError(result || combinedError)) {
+      if (response.status === 409 || isAlreadyExistsNimbusError(result || combinedError)) {
         const recovered = await recoverExistingNimbusShipment({
           supabase,
           orderId: order.id,
